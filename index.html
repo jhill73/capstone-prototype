@@ -8,13 +8,13 @@
   :root{
     --bg:#f5f7fa; --card:#fff; --ink:#1d2733; --muted:#566272; --line:#d5dbe3;
     --accent:#1f5fa8; --accent-ink:#fff; --warn-bg:#fff4d6; --warn-line:#e0b840;
-    --crisis-bg:#fde8e8; --crisis-line:#c0392b;
   }
   *{box-sizing:border-box}
   body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
   main{max-width:640px;margin:0 auto;padding:16px 16px 48px}
   h1{font-size:1.45rem;margin:.2em 0 .3em}
   h2{font-size:1.2rem;margin:0 0 .4em}
+  h3{font-size:1.02rem;margin:.9em 0 .2em}
   p{margin:.4em 0 .8em}
   .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin:14px 0}
   .proto{background:var(--warn-bg);border:1px solid var(--warn-line);border-radius:12px;padding:12px 14px;font-size:.95rem}
@@ -36,6 +36,7 @@
   textarea{width:100%;min-height:110px;padding:10px;border:2px solid var(--line);border-radius:10px;font:inherit;resize:vertical}
   textarea:focus{outline:3px solid #7fb0e8;border-color:var(--accent)}
   button{font:inherit;font-weight:600;border-radius:10px;padding:14px 18px;min-height:48px;cursor:pointer;border:2px solid var(--accent)}
+  button:disabled{opacity:.6;cursor:progress}
   .primary{background:var(--accent);color:var(--accent-ink);width:100%}
   .secondary{background:#fff;color:var(--accent);width:100%;margin-top:10px}
   .err{color:#a11d1d;font-weight:600;margin:.4em 0 0}
@@ -54,6 +55,12 @@
   td,th{border-bottom:1px solid var(--line);padding:6px 4px;text-align:left;vertical-align:top}
   blockquote{margin:.3em 0 .8em;padding:8px 12px;border-left:4px solid var(--line);background:#f8f9fb;white-space:pre-wrap}
   .small{font-size:.88rem;color:var(--muted)}
+  /* AI draft summary */
+  .aistatus{margin:.7em 0 0;padding:10px 12px;border-radius:8px;background:#eef3fa;border:1px solid #c5d3e6;font-size:.95rem}
+  .aistatus.bad{background:#fdecec;border-color:#d99a9a;color:#7a1616}
+  .aidraft{border:2px solid var(--accent);border-radius:10px;padding:12px 14px;margin-top:12px;background:#f7fafe}
+  .bar{height:8px;border-radius:4px;background:#d5dbe3;overflow:hidden;margin-top:8px}
+  .bar > div{height:100%;width:0;background:var(--accent);transition:width .2s}
 </style>
 </head>
 <body>
@@ -211,6 +218,19 @@
       <blockquote id="a5"></blockquote>
     </div>
 
+    <!-- AI draft summary: runs in this browser, no key, no server -->
+    <div class="card" id="ai-card">
+      <h2>Draft summary <span class="tag">AI DEMO</span></h2>
+      <p class="small">
+        A small AI model runs inside this page, on this device, with no account or key. The first time, the browser
+        downloads the model files (a few hundred MB) from public servers, then reuses them. Your answers are not sent anywhere
+        and are not saved. The draft does not change the tier above.
+      </p>
+      <button class="primary" id="btn-summary" type="button">Generate draft summary</button>
+      <div id="ai-status" class="aistatus hidden" role="status" aria-live="polite"></div>
+      <div id="ai-output" class="aidraft hidden"></div>
+    </div>
+
     <div class="card">
       <h2>How the rules work</h2>
       <ul class="small">
@@ -335,7 +355,7 @@
   }
 
   function esc(s) {
-    return s.replace(/[&<>"]/g, function (c) {
+    return String(s).replace(/[&<>"]/g, function (c) {
       return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c];
     });
   }
@@ -353,13 +373,208 @@
     $("a3").textContent = r.scores[2] + " of 5";
     $("a4").textContent = r.q4 || "(left blank)";
     $("a5").textContent = r.q5 || "(left blank)";
+    resetSummary();
+  }
+
+  /* =====================================================================
+     AI DRAFT SUMMARY  (runs in this browser; no key, no server)
+     - Model: a small public instruction-tuned T5 model via Transformers.js,
+       loaded from a CDN on first use and run with WebAssembly (no GPU).
+     - The model writes ONE sentence paraphrasing the written answers.
+     - Page code fills in the scores sentence and the "unclear or unanswered"
+       sentence from the literal answers (small models are unreliable at this).
+     - The model's sentence must pass checks; if anything fails, the page shows
+       "Summary unavailable" and never substitutes a sample.
+     ===================================================================== */
+  var LIB_URL  = "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3";
+  var MODEL_ID = "Xenova/LaMini-Flan-T5-248M"; // swap for "Xenova/flan-t5-small" for a smaller, faster, weaker model
+  var MAX_INPUT_CHARS = 1200;
+
+  var modelPromise = null;
+  var progressHandler = null;
+  var runToken = 0;
+
+  function loadModel() {
+    if (!modelPromise) {
+      modelPromise = import(LIB_URL).then(function (tf) {
+        tf.env.allowLocalModels = false;
+        return tf.pipeline("text2text-generation", MODEL_ID, {
+          dtype: "q8",
+          progress_callback: function (d) { if (progressHandler) progressHandler(d); }
+        });
+      }).catch(function (e) { modelPromise = null; throw e; });
+    }
+    return modelPromise;
+  }
+
+  function setStatus(html, bad) {
+    var s = $("ai-status");
+    s.className = "aistatus" + (bad ? " bad" : "");
+    s.innerHTML = html;
+  }
+  function clearStatus() { $("ai-status").className = "aistatus hidden"; $("ai-status").innerHTML = ""; }
+
+  function resetSummary() {
+    runToken++; // cancels any run still in progress
+    clearStatus();
+    $("ai-output").className = "aidraft hidden";
+    $("ai-output").innerHTML = "";
+    $("btn-summary").disabled = false;
+  }
+
+  var BARE_YES = /^(?:yes|yeah|yep|yup)[.! ]*$/i;
+  var BARE_ANY = /^(?:yes|yeah|yep|yup|no|nope|nah|none|n\/a|na|nothing|not really)[.! ]*$/i;
+  var UNSURE   = /\b(?:i don't know|i do not know|not sure|unsure|idk|i'm not sure)\b/i;
+
+  // Page-built parts (from the literal answers)
+  function scoresSentence(r) {
+    var s = "Scores (1 = not at all, 5 = very much) were " + r.scores[0] + " for feeling down or hopeless, " +
+      r.scores[1] + " for thoughts of hurting themselves or wishing not to be here, and " +
+      r.scores[2] + " for difficulty keeping safe";
+    var q5 = r.q5.trim();
+    if (q5 && BARE_ANY.test(q5)) s += ", and they answered \u201C" + q5.replace(/[.! ]+$/, "") + "\u201D when asked if anything was pressing";
+    return s + ".";
+  }
+
+  function unclearSentence(r, truncated) {
+    var q4 = r.q4.trim(), q5 = r.q5.trim(), items = [];
+    if (!q4) items.push("Q4 was left blank");
+    if (!q5) items.push("Q5 was left blank");
+    else if (BARE_YES.test(q5)) items.push("Q5 was answered only \u201C" + q5.replace(/[.! ]+$/, "") + "\u201D and did not specify what was pressing");
+    if (q4 && UNSURE.test(q4)) items.push("in Q4 the person said they were unsure and did not say more");
+    if (q5 && !BARE_ANY.test(q5) && UNSURE.test(q5)) items.push("in Q5 the person said they were unsure and did not say more");
+    if (truncated) items.push("the written answers were long, so only the first part was summarized");
+    if (!items.length) return "All five questions were answered, and no clarification was needed to summarize them.";
+    var txt = items.join("; ");
+    return txt.charAt(0).toUpperCase() + txt.slice(1) + ".";
+  }
+
+  // Text that goes to the model: only written answers that say something beyond yes/no.
+  function modelInput(r) {
+    var parts = [r.q4.trim(), r.q5.trim()].filter(function (t) { return t && !BARE_ANY.test(t); });
+    var text = parts.join(" ").replace(/\s+/g, " ");
+    var truncated = false;
+    if (text.length > MAX_INPUT_CHARS) { text = text.slice(0, MAX_INPUT_CHARS); truncated = true; }
+    return { text: text, truncated: truncated };
+  }
+
+  function buildPrompt(text) {
+    return "Summarize what the writer says in one short sentence that begins with \u201CThe person wrote that\u201D. " +
+      "Use only facts stated in the text. Do not add, guess, or interpret anything.\n\nText: \u201C" + text + "\u201D";
+  }
+
+  // Checks on the model's sentence. Returns a clean sentence or null.
+  var NOVEL_TERMS = ["diagnos","disorder","depress","anxi","risk","tier","recommend","appoint","urgent","emerg","intent",
+    "suicid","self-h","harm","danger","psycho","paranoi","abus","assault","threat","therap","medicat","should","schedule"];
+  var ALLOWED_STEMS = ["perso","wrote","write","there","their","these","those","being","about","which","other","thing",
+    "latel","recen","curre","somet","still","becau","while","thoug","write","says"];
+
+  function checkSentence(raw, inputText) {
+    var out = (raw || "").replace(/\s+/g, " ").trim();
+    if (!out) return null;
+    var first = out.split(/(?<=[.!?])\s+/)[0].trim();
+    if (first.length < 12) return null;
+    if (!/[.!?]$/.test(first)) first += ".";
+    var lowOut = first.toLowerCase(), lowIn = inputText.toLowerCase();
+    for (var i = 0; i < NOVEL_TERMS.length; i++) {
+      if (lowOut.indexOf(NOVEL_TERMS[i]) !== -1 && lowIn.indexOf(NOVEL_TERMS[i]) === -1) return null;
+    }
+    var inStems = {};
+    (lowIn.match(/[a-z']+/g) || []).forEach(function (w) { inStems[w.slice(0, 5)] = true; });
+    ALLOWED_STEMS.forEach(function (w) { inStems[w] = true; });
+    var novel = 0;
+    (lowOut.match(/[a-z']+/g) || []).forEach(function (w) {
+      if (w.length >= 5 && !inStems[w.slice(0, 5)]) novel++;
+    });
+    if (novel > 2) return null;
+    return first;
+  }
+
+  function onProgress(d) {
+    if (!d) return;
+    if (d.status === "progress" && typeof d.progress === "number") {
+      progressHandler.files = progressHandler.files || {};
+      progressHandler.files[d.file] = { loaded: d.loaded || 0, total: d.total || 0 };
+      var l = 0, t = 0, k;
+      for (k in progressHandler.files) { l += progressHandler.files[k].loaded; t += progressHandler.files[k].total; }
+      var pct = t ? Math.min(100, Math.round((l / t) * 100)) : Math.round(d.progress);
+      setStatus("<strong>Loading the AI model&hellip;</strong> " + pct + "% downloaded. " +
+        "This can take a minute the first time. Keep this page open." +
+        '<div class="bar"><div style="width:' + pct + '%"></div></div>');
+    }
+  }
+
+  function showUnavailable(reason) {
+    $("ai-output").className = "aidraft hidden";
+    $("ai-output").innerHTML = "";
+    setStatus("<strong>Summary unavailable.</strong> " + esc(reason) +
+      " No substitute text was shown, and the sorting result above is unchanged.", true);
+  }
+
+  async function generateSummary() {
+    if (!latest) return;
+    var token = ++runToken;
+    var r = latest;
+    var btn = $("btn-summary");
+    btn.disabled = true;
+    $("ai-output").className = "aidraft hidden";
+    setStatus("<strong>Loading the AI model&hellip;</strong> Starting up. The first run downloads the model files and can take a minute.");
+
+    var inp = modelInput(r);
+    var sentence = null, ms = 0;
+
+    try {
+      if (!inp.text) {
+        // Nothing beyond blank / yes / no to summarize: no model call is needed or made.
+        sentence = null;
+      } else {
+        progressHandler = onProgress; progressHandler.files = {};
+        var gen = await loadModel();
+        if (token !== runToken) return;
+        setStatus("<strong>Writing the draft&hellip;</strong> The model is running on this device.");
+        var t0 = performance.now();
+        var res = await gen(buildPrompt(inp.text), { max_new_tokens: 60, do_sample: false });
+        ms = performance.now() - t0;
+        if (token !== runToken) return;
+        var raw = Array.isArray(res) ? (res[0] && res[0].generated_text) : (res && res.generated_text);
+        sentence = checkSentence(raw, inp.text);
+        if (!sentence) {
+          showUnavailable("The model replied, but its sentence did not pass the page's checks (it was empty, or it added words that are not in the answers).");
+          btn.disabled = false;
+          return;
+        }
+      }
+    } catch (e) {
+      if (token !== runToken) return;
+      showUnavailable("The model could not be loaded or run. This usually means the browser is offline the first time, " +
+        "the model files were blocked, or the device is low on memory. Check your connection and try again.");
+      btn.disabled = false;
+      return;
+    }
+
+    var reported = scoresSentence(r) + (sentence ? " " + sentence : "");
+    var unclear = unclearSentence(r, inp.truncated);
+    var meta = sentence
+      ? "Model: " + esc(MODEL_ID) + " &middot; ran in this browser &middot; " + (ms / 1000).toFixed(1) + " s. " +
+        "The model wrote the sentence about the written answers; page code filled in the scores and the blank-answer check."
+      : "No written text beyond blank, yes, or no was given, so the model was not used. Page code built this draft from the literal answers.";
+
+    clearStatus();
+    var out = $("ai-output");
+    out.className = "aidraft";
+    out.innerHTML =
+      '<span class="tag">AI-generated draft&mdash;demo only</span>' +
+      '<h3>What the person reported</h3><p>' + esc(reported) + '</p>' +
+      '<h3>What is unclear or unanswered</h3><p>' + esc(unclear) + '</p>' +
+      '<p class="small">' + meta + ' Not a diagnosis, not a risk rating, and not advice. A clinician makes the real decision.</p>';
+    btn.disabled = false;
   }
 
   /* ---------- Events ---------- */
   $("form").addEventListener("submit", function (e) {
     e.preventDefault();
     var scores = [], ok = true, firstBad = null;
-    ["q1", "q2", "q3"].forEach(function (q, i) {
+    ["q1", "q2", "q3"].forEach(function (q) {
       var sel = document.querySelector('input[name="' + q + '"]:checked');
       var err = $("err-" + q);
       if (!sel) { ok = false; err.classList.remove("hidden"); if (!firstBad) firstBad = err; }
@@ -375,9 +590,11 @@
 
   $("btn-provider").addEventListener("click", function () { show("screen-provider"); });
   $("btn-back").addEventListener("click", function () { show("screen-results"); });
+  $("btn-summary").addEventListener("click", generateSummary);
 
   function restart() {
     latest = null;
+    resetSummary();
     $("form").reset();
     ["q1", "q2", "q3"].forEach(function (q) { $("err-" + q).classList.add("hidden"); });
     $("alert-box").innerHTML = ""; $("reasons").innerHTML = "";
