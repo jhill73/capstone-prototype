@@ -645,55 +645,44 @@
     }).filter(function (l) { return l; }).join("\n");
   }
 
+  // True when every word of `part` appears in `whole`, in the same order (so `part` is a shortened copy of `whole`).
+  function isShortenedCopy(part, whole) {
+    var p = words(part), w = words(whole), k = 0, i;
+    if (!p.length) return false;
+    for (i = 0; i < w.length && k < p.length; i++) { if (w[i] === p[k]) k++; }
+    return k === p.length;
+  }
+
+  var LABELS = ["Response about how things have been going:", "Response about anything pressing:"];
+
+  // Reads the two "Response about ..." lines the model wrote. A line is accepted only if the quoted part is
+  // the person's own words (a shortened copy is repaired to the exact full answer). Anything invented is rejected.
+  // The final draft is built from the exact answers, so nothing the model made up can reach the screen.
   function validateSummary(raw, r) {
-    var text = cleanGeneratedText(raw);
-    if (!text) return { why: "the reply was empty" };
-    // The page writes the ratings sentence itself, so drop one if the model wrote it anyway.
-    text = text.replace(/Scale responses:[\s\S]*?(?=Response about how)/i, "").trim();
-    var answers = answerList(r), flat = plain(text), i, j;
-
-    // 1) Both written answers must appear exactly as written.
-    for (i = 3; i < 5; i++) {
-      if (answers[i] !== "(No answer)" && flat.indexOf(plain(answers[i])) === -1) {
-        return { why: "it changed or left out the written answer to question " + (i + 1) };
-      }
-    }
-    // Text outside the copied answers is the model's own wording; the remaining checks look only at that.
-    var outside = flat;
-    for (i = 3; i < 5; i++) {
-      if (answers[i] !== "(No answer)") outside = outside.split(plain(answers[i])).join(" ");
-    }
-
-    // 2) The model must not write any ratings of its own (the page supplies them).
-    if (/\b[1-5]\s*(?:\/|out of)\s*5\b/i.test(outside)) return { why: "it wrote ratings of its own instead of leaving them to the page" };
-
-    // 3) At most three sentences of the model's own wording.
-    var n = (outside.match(/[.!?]["')\]]*(?=\s|$)/g) || []).length;
-    if (n > 3) return { why: "the draft had more than three sentences" };
-
-    // 4) Third person, and no inference, diagnosis, advice, or added time details.
-    var ow = words(outside);
-    for (i = 0; i < ow.length; i++) {
-      if (/^(?:i|me|my|mine|myself)(?:'[a-z]+)?$/.test(ow[i])) return { why: "it used first person (“" + ow[i] + "”) outside the copied answers" };
-    }
-    var context = words(SUMMARY_QUESTIONS.map(function (q) { return q.question; }).join(" ") + " " + r.q4 + " " + r.q5);
-    var ctxSet = {}; context.forEach(function (w) { ctxSet[w] = true; });
-    for (i = 0; i < ow.length; i++) {
-      for (j = 0; j < BANNED_PREFIXES.length; j++) {
-        var pre = BANNED_PREFIXES[j];
-        if (ow[i].indexOf(pre) === 0 && !context.some(function (w) { return w.indexOf(pre) === 0; })) {
-          return { why: "it used “" + ow[i] + "”, which the limits do not allow" };
+    var text = cleanGeneratedText(raw).replace(/Scale responses:[\s\S]*?(?=Response about how)/i, " ");
+    if (!text.trim()) return { why: "the reply was empty" };
+    text = text.replace(/\s*(Response about anything pressing:)/i, "\n$1").replace(/(Response about how things have been going:)/i, "\n$1");
+    var answers = answerList(r), lines = [], q;
+    for (q = 0; q < 2; q++) {
+      var label = LABELS[q], ans = answers[q + 3], seg = null;
+      text.split("\n").forEach(function (ln) {
+        ln = ln.trim();
+        if (ln.toLowerCase().indexOf(label.toLowerCase()) === 0) seg = ln.slice(label.length).trim();
+      });
+      if (seg === null) return { why: "it left out the line for question " + (q + 4) };
+      seg = seg.replace(/[.\s]*$/, "").replace(/^["\u201C]+|["\u201D]+$/g, "").trim();
+      if (ans === "(No answer)") {
+        if (!/no answer|unanswered|not answered|left blank|no response/i.test(seg)) {
+          return { why: "question " + (q + 4) + " was left blank but the model did not say so" };
         }
-      }
-      if (TIME_WORDS.indexOf(ow[i]) !== -1 && !ctxSet[ow[i]]) {
-        var okGroup = false;
-        for (j = 0; j < TIME_GROUPS.length; j++) {
-          if (TIME_GROUPS[j].indexOf(ow[i]) !== -1 && TIME_GROUPS[j].some(function (g) { return ctxSet[g]; })) okGroup = true;
-        }
-        if (!okGroup) return { why: "it added the time detail “" + ow[i] + "”, which is not in the answers" };
+        lines.push(label + " no answer was given.");
+      } else if (plain(seg) === plain(ans) || plain(seg) === plain(ans).replace(/[.!?]+$/, "") || isShortenedCopy(seg, ans)) {
+        lines.push(label + ' "' + ans + '"');   // exact words, from the questionnaire
+      } else {
+        return { why: "it changed or added words in the written answer to question " + (q + 4) };
       }
     }
-    return { reported: scaleSentence(r) + "\n" + text };
+    return { reported: scaleSentence(r) + "\n" + lines.join("\n") };
   }
 
   // Written by the page from the literal answers (not by the model).
@@ -748,8 +737,7 @@
       '<h3>What is unclear or unanswered</h3><p>' + esc(makeUnclearText(r)) + '</p>' +
       '<p><strong>Check this draft against the written answers above.</strong> AI drafts can make mistakes.</p>' +
       '<p class="small">Model: ' + esc(run.spec.id) + ' &middot; ran in this browser on your device &middot; ' +
-      (run.ms / 1000).toFixed(1) + ' s. The model copied the ratings and written answers; the page checked them and wrote the &ldquo;unclear or unanswered&rdquo; section from the literal answers. ' +
-      'Not a diagnosis, not a risk rating, and not advice. A clinician makes the real decision.</p>';
+      (run.ms / 1000).toFixed(1) + ' s. The model picked out the two written answers; the page checked them against what was typed, restored the exact words, wrote the ratings, and wrote the &ldquo;unclear or unanswered&rdquo; section. Not a diagnosis, not a risk rating, and not advice. A clinician makes the real decision.</p>';
     btn.disabled = false;
   }
 
