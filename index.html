@@ -660,11 +660,18 @@
   // The final draft is built from the exact answers, so nothing the model made up can reach the screen.
   function validateSummary(raw, r) {
     var text = cleanGeneratedText(raw).replace(/Scale responses:[\s\S]*?(?=Response about how)/i, " ");
+    if (!r.q4 && !r.q5) {   // nothing was written, so there is nothing for a model to copy
+      return { reported: scaleSentence(r) + "\n" + LABELS[0] + " no answer was given.\n" + LABELS[1] + " no answer was given." };
+    }
     if (!text.trim()) return { why: "the reply was empty" };
     text = text.replace(/\s*(Response about anything pressing:)/i, "\n$1").replace(/(Response about how things have been going:)/i, "\n$1");
     var answers = answerList(r), lines = [], q;
     for (q = 0; q < 2; q++) {
       var label = LABELS[q], ans = answers[q + 3], seg = null;
+      if (ans === "(No answer)") {   // blank: the page says so itself and ignores anything the model wrote for it
+        lines.push(label + " no answer was given.");
+        continue;
+      }
       text.split("\n").forEach(function (ln) {
         ln = ln.trim();
         if (ln.toLowerCase().indexOf(label.toLowerCase()) === 0) seg = ln.slice(label.length).trim();
@@ -708,7 +715,11 @@
 
     var run;
     try {
-      run = await runDraft(r, token);
+      if (!r.q4 && !r.q5) {
+        run = { raw: "", parsed: validateSummary("", r), spec: null, ms: 0 };  // no written answers: no model needed
+      } else {
+        run = await runDraft(r, token);
+      }
     } catch (e) {
       if (token !== runToken) return;
       try { console.error("Draft summary error:", e); } catch (_) {}
@@ -736,8 +747,11 @@
       '<h3>What the person reported</h3><p style="white-space:pre-line">' + esc(parsed.reported) + '</p>' +
       '<h3>What is unclear or unanswered</h3><p>' + esc(makeUnclearText(r)) + '</p>' +
       '<p><strong>Check this draft against the written answers above.</strong> AI drafts can make mistakes.</p>' +
-      '<p class="small">Model: ' + esc(run.spec.id) + ' &middot; ran in this browser on your device &middot; ' +
-      (run.ms / 1000).toFixed(1) + ' s. The model picked out the two written answers; the page checked them against what was typed, restored the exact words, wrote the ratings, and wrote the &ldquo;unclear or unanswered&rdquo; section. Not a diagnosis, not a risk rating, and not advice. A clinician makes the real decision.</p>';
+      '<p class="small">' + (run.spec
+        ? 'Model: ' + esc(run.spec.id) + ' &middot; ran in this browser on your device &middot; ' + (run.ms / 1000).toFixed(1) +
+          ' s. The model picked out the two written answers; the page checked them against what was typed, restored the exact words, wrote the ratings, and wrote the &ldquo;unclear or unanswered&rdquo; section. '
+        : 'No written answers were given, so no AI model was needed and none was run. The page wrote everything above. ') +
+      'Not a diagnosis, not a risk rating, and not advice. A clinician makes the real decision.</p>';
     btn.disabled = false;
   }
 
