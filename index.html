@@ -413,12 +413,24 @@
 
   var libPromise = null, pipes = {}, progressFiles = {}, runToken = 0;
 
+  var stageText = "", stageStart = 0, tick = null;
+  function stopTick() { if (tick) { clearInterval(tick); tick = null; } }
+  // Shows the current stage with a running clock, so it is clear the page is still working (or stuck where).
+  function setStage(html) {
+    stageText = html; stageStart = Date.now();
+    stopTick();
+    var draw = function () {
+      setStatus(stageText + ' <span class="small">(' + Math.round((Date.now() - stageStart) / 1000) + ' s on this step)</span>');
+    };
+    draw(); tick = setInterval(draw, 1000);
+  }
   function setStatus(html, bad) {
+    if (bad) stopTick();
     var s = $("ai-status");
     s.className = "aistatus" + (bad ? " bad" : "");
     s.innerHTML = html;
   }
-  function clearStatus() { $("ai-status").className = "aistatus hidden"; $("ai-status").innerHTML = ""; }
+  function clearStatus() { stopTick(); $("ai-status").className = "aistatus hidden"; $("ai-status").innerHTML = ""; }
 
   function resetSummary() {
     runToken++; // cancels any run still in progress
@@ -459,6 +471,7 @@
       var l = 0, t = 0, k;
       for (k in progressFiles) { l += progressFiles[k].loaded; t += progressFiles[k].total; }
       var pct = t ? Math.min(100, Math.round((l / t) * 100)) : Math.round(d.progress || 0);
+      stopTick();
       setStatus("<strong>Loading the AI model&hellip;</strong> " + pct + "% downloaded. " +
         "This is a one-time download and can take a few minutes. Keep this page open." +
         '<div class="bar"><div style="width:' + pct + '%"></div></div>');
@@ -521,6 +534,17 @@
       "Write only those two factual sentences:";
   }
 
+  function withTimeout(promise, ms, msg) {
+    return new Promise(function (resolve, reject) {
+      var t = setTimeout(function () { reject(new Error(msg)); }, ms);
+      promise.then(function (v) { clearTimeout(t); resolve(v); }, function (e) { clearTimeout(t); reject(e); });
+    });
+  }
+  function disposePipe(id) {
+    var pr = pipes[id]; delete pipes[id];
+    if (pr) pr.then(function (g) { try { if (g && g.dispose) g.dispose(); } catch (_) {} }, function () {});
+  }
+
   // A worked example with invented answers, shown to the model as an earlier exchange.
   var EXAMPLE_R = { scores: [3, 2, 1], q4: "Work has been stressful.", q5: "No" };
   var EXAMPLE_REPLY = 'Response about how things have been going: "Work has been stressful."\nResponse about anything pressing: "No."';
@@ -533,34 +557,35 @@
 
   // Loads (if needed) and runs models in order until one gives a draft that passes the checks.
   async function runDraft(r, token) {
-    var tf = await loadLib(), errs = [], lastRaw = null, lastWhy = null;
+    var tf = await withTimeout(loadLib(), 60000, "the AI library did not load within 1 minute (check the internet connection)"), errs = [], lastRaw = null, lastWhy = null;
     for (var i = 0; i < MODELS.length; i++) {
       var spec = MODELS[i];
       try {
         progressFiles = {};
-        setStatus("<strong>Loading the AI model&hellip;</strong> Starting up. " +
+        for (var k in pipes) { if (k !== spec.id) { disposePipe(k); } }  // free memory from a previous model
+        setStage("<strong>Loading the AI model</strong> (" + esc(spec.id.split("/")[1]) + "; model " + (i + 1) + " of " + MODELS.length + "). " +
           (pipes[spec.id] ? "" : "The first time, this downloads the model files and can take a few minutes. "));
         var gen = await getPipe(tf, spec);
         if (token !== runToken) return null;
-        setStatus("<strong>Writing the draft&hellip;</strong> The model is running on your device. This can take up to a minute.");
+        setStage("<strong>Writing the draft</strong> (" + esc(spec.id.split("/")[1]) + "). The model is running on your device. This usually takes under a minute; the page gives up after 2 minutes.");
         var t0 = performance.now();
-        var res = await gen([
+        var res = await withTimeout(gen([
           { role: "system", content: SYSTEM_PROMPT },
           { role: "user", content: makeSummaryPrompt(EXAMPLE_R) },
           { role: "assistant", content: EXAMPLE_REPLY },
           { role: "user", content: makeSummaryPrompt(r) }
-        ], { max_new_tokens: 180, do_sample: false, repetition_penalty: 1.0 });
+        ], { max_new_tokens: 120, do_sample: false, repetition_penalty: 1.0 }), 120000, "writing the draft took longer than 2 minutes");
         var raw = extractReply(res), v = validateSummary(raw, r);
         try { console.log("Model:", spec.id, "\nRaw reply:", raw, "\nChecks:", v.why || "passed"); } catch (_) {}
         if (!v.why) return { raw: raw, parsed: v, spec: spec, ms: performance.now() - t0 };
         lastRaw = raw; lastWhy = spec.id.split("/")[1] + ": " + v.why;
         errs.push(lastWhy);
-        if (i < MODELS.length - 1) setStatus("<strong>Trying another AI model&hellip;</strong> The previous draft did not pass the checks.");
+        if (i < MODELS.length - 1) setStage("<strong>Trying another AI model&hellip;</strong> The previous draft did not pass the checks.");
       } catch (e) {
         errs.push(spec.id.split("/")[1] + ": " + describeError(e));
         try { console.warn("Model failed:", spec.id, e); } catch (_) {}
         if (i < MODELS.length - 1) {
-          setStatus("<strong>Trying another AI model&hellip;</strong> The previous one could not run on this device.");
+          setStage("<strong>Trying another AI model&hellip;</strong> The previous one could not run on this device.");
         }
       }
     }
@@ -671,7 +696,7 @@
     var token = ++runToken, r = latest, btn = $("btn-summary");
     btn.disabled = true;
     $("ai-output").className = "aidraft hidden";
-    setStatus("<strong>Loading the AI model&hellip;</strong> Starting up.");
+    setStage("<strong>Starting up&hellip;</strong> Loading the page's AI code from the internet.");
 
     var run;
     try {
